@@ -1,4 +1,4 @@
-name: name: Literature Reading 自动打包
+name: Literature Reading 自动打包
 
 on:
   workflow_dispatch:
