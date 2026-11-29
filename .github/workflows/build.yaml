@@ -544,61 +544,207 @@ jobs:
           dart run build_runner build --delete-conflicting-outputs
           npm ci --prefix assets/foliate-js
           (cd assets/foliate-js && node node_modules/webpack-cli/bin/cli.js --config webpack.config.js)
-      - name: Configure download.onnxruntime.ai mirror fallback for CocoaPods
+      - name: Resolve working ONNX Runtime mirror or version for iOS CocoaPods
         run: |
-          mkdir -p "$RUNNER_TEMP/ort-curl-bin"
-          cat <<'EOF' > "$RUNNER_TEMP/ort-curl-bin/curl"
-          #!/usr/bin/env bash
-          old_base="https://download.onnxruntime.ai/"
-          ort_url=""
-          for arg in "$@"; do
-            if [[ "$arg" == "$old_base"* ]]; then
-              ort_url="$arg"
-              break
-            fi
-          done
-          if [[ -z "$ort_url" ]]; then
-            exec /usr/bin/curl "$@"
-          fi
-          /usr/bin/curl "$@"
-          rc=$?
-          if [[ "$rc" -eq 0 ]]; then
-            exit 0
-          fi
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import stat
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
 
-          try_mirror() {
-            local label="$1"
-            local new_url="$2"
-            local alt_args=()
-            shift 2
-            for arg in "$@"; do
-              if [[ "$arg" == "$ort_url" ]]; then
-                alt_args+=("$new_url")
-              else
-                alt_args+=("$arg")
-              fi
-            done
-            echo "[ios-ort-fix] Trying ${label}: ${new_url}" >&2
-            /usr/bin/curl -f -L "${alt_args[@]}"
-          }
+          OLD_BASE = "https://download.onnxruntime.ai/"
+          PINNED_VER = "1.23.0"
+          RUNNER_TEMP = Path(os.environ["RUNNER_TEMP"])
+          WRAPPER_DIR = RUNNER_TEMP / "ort-curl-bin"
+          WRAPPER_PATH = WRAPPER_DIR / "curl"
+          GITHUB_PATH = Path(os.environ["GITHUB_PATH"])
 
-          rel_path="${ort_url#"$old_base"}"
-          if try_mirror "Azure Blob (\$web)" "https://onnxruntimepackages.blob.core.windows.net/\$web/${rel_path}" "$@"; then
-            exit 0
-          fi
-          if try_mirror "Azure Blob (onnxruntime)" "https://onnxruntimepackages.blob.core.windows.net/onnxruntime/${rel_path}" "$@"; then
-            exit 0
-          fi
-          if [[ "$rel_path" =~ ^([^/]+-([0-9]+\.[0-9]+\.[0-9]+)\.zip)$ ]]; then
-            gh_url="https://github.com/microsoft/onnxruntime/releases/download/v${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
-            if try_mirror "GitHub Releases" "$gh_url" "$@"; then
-              exit 0
-            fi
-          fi
-          exit "$rc"
-          EOF
-          chmod +x "$RUNNER_TEMP/ort-curl-bin/curl"
-          echo "$RUNNER_TEMP/ort-curl-bin" >> "$GITHUB_PATH"
+          def probe_url(url: str) -> int:
+              req = urllib.request.Request(
+                  url,
+                  method="GET",
+                  headers={
+                      "Range": "bytes=0-0",
+                      "User-Agent": "CocoaPods/1.17.0",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status
+              except urllib.error.HTTPError as e:
+                  return e.code
+              except Exception as e:
+                  print(f"  [probe] {url} -> ERROR: {e}")
+                  return -1
+
+          def fetch_json(url: str):
+              req = urllib.request.Request(url, headers={"User-Agent": "modu-ci/1.0"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def podspec_url(pod: str, ver: str) -> str:
+              h = hashlib.md5(pod.encode("utf-8")).hexdigest()
+              return f"https://cdn.cocoapods.org/Specs/{h[0]}/{h[1]}/{h[2]}/{pod}/{ver}/{pod}.podspec.json"
+
+          def install_curl_wrapper(mirror_base: str):
+              WRAPPER_DIR.mkdir(parents=True, exist_ok=True)
+              script = (
+                  "#!/usr/bin/env bash\n"
+                  f'old_base="{OLD_BASE}"\n'
+                  f'new_base="{mirror_base}"\n'
+                  "new_args=()\n"
+                  "rewritten=0\n"
+                  'for arg in "$@"; do\n'
+                  '  if [[ "$arg" == "$old_base"* ]]; then\n'
+                  '    rel="${arg#"$old_base"}"\n'
+                  '    new_args+=("${new_base}${rel}")\n'
+                  '    echo "[ios-ort-fix] Redirecting ${arg} -> ${new_base}${rel}" >&2\n'
+                  "    rewritten=1\n"
+                  "  else\n"
+                  '    new_args+=("$arg")\n'
+                  "  fi\n"
+                  "done\n"
+                  'exec /usr/bin/curl "${new_args[@]}"\n'
+              )
+              WRAPPER_PATH.write_text(script, encoding="utf-8")
+              WRAPPER_PATH.chmod(WRAPPER_PATH.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+              with GITHUB_PATH.open("a", encoding="utf-8") as f:
+                  f.write(str(WRAPPER_DIR) + "\n")
+              print(f"[ios-ort-fix] Installed curl wrapper redirecting {OLD_BASE} -> {mirror_base}")
+
+          def check_pair(c_url: str, objc_url: str) -> bool:
+              sc = probe_url(c_url)
+              print(f"  [probe] {c_url} -> HTTP {sc}")
+              if sc not in (200, 206):
+                  return False
+              so = probe_url(objc_url)
+              print(f"  [probe] {objc_url} -> HTTP {so}")
+              return so in (200, 206)
+
+          c_file = f"pod-archive-onnxruntime-c-{PINNED_VER}.zip"
+          objc_file = f"pod-archive-onnxruntime-objc-{PINNED_VER}.zip"
+
+          print(f"[ios-ort-fix] Step 1: Checking original {OLD_BASE} for {PINNED_VER}...")
+          if check_pair(OLD_BASE + c_file, OLD_BASE + objc_file):
+              print("[ios-ort-fix] Original download.onnxruntime.ai is healthy; no workaround needed.")
+              sys.exit(0)
+
+          candidate_bases = [
+              "https://onnxruntimepackages.z14.web.core.windows.net/",
+          ]
+
+          print("[ios-ort-fix] Step 2: Querying CocoaPods Trunk for latest onnxruntime-c podspecs...")
+          trunk_versions = []
+          try:
+              meta = fetch_json("https://trunk.cocoapods.org/api/v1/pods/onnxruntime-c")
+              for v in meta.get("versions", []):
+                  name = v.get("name", "")
+                  if re.fullmatch(r"\d+\.\d+\.\d+", name):
+                      trunk_versions.append(name)
+              trunk_versions.sort(key=lambda s: tuple(int(p) for p in s.split(".")), reverse=True)
+              print(f"  [trunk] Latest stable onnxruntime-c versions: {trunk_versions[:8]}")
+          except Exception as e:
+              print(f"  [trunk] Failed to query Trunk API: {e}")
+
+          spec_urls_by_ver = {}
+          for ver in trunk_versions[:10]:
+              try:
+                  c_spec = fetch_json(podspec_url("onnxruntime-c", ver))
+                  c_http = c_spec.get("source", {}).get("http", "")
+                  if c_http:
+                      base = c_http.rsplit("/", 1)[0] + "/"
+                      if base != OLD_BASE and base not in candidate_bases:
+                          candidate_bases.append(base)
+                      spec_urls_by_ver[ver] = c_http
+              except Exception as e:
+                  print(f"  [spec] Failed to read onnxruntime-c {ver}: {e}")
+
+          print(f"[ios-ort-fix] Step 3: Probing mirror bases for pinned {PINNED_VER}: {candidate_bases}")
+          for base in candidate_bases:
+              if check_pair(base + c_file, base + objc_file):
+                  install_curl_wrapper(base)
+                  sys.exit(0)
+
+          print("[ios-ort-fix] Step 4: Pinned 1.23.0 unreachable; probing newer 1.x versions from CocoaPods Trunk...")
+          # Prefer 1.23.x, then 1.24.x+, then 1.22.x
+          ordered_vers = [v for v in trunk_versions if v.startswith("1.23.") and v != PINNED_VER]
+          ordered_vers += [v for v in trunk_versions if v.startswith("1.") and not v.startswith("1.23.") and tuple(int(p) for p in v.split(".")) >= (1, 22, 0)]
+
+          selected_ver = None
+          needed_mirror = None
+          for ver in ordered_vers[:10]:
+              try:
+                  c_http = spec_urls_by_ver.get(ver) or fetch_json(podspec_url("onnxruntime-c", ver)).get("source", {}).get("http", "")
+                  o_http = fetch_json(podspec_url("onnxruntime-objc", ver)).get("source", {}).get("http", "")
+              except Exception as e:
+                  print(f"  [spec] Skipping {ver}: {e}")
+                  continue
+              if not c_http or not o_http:
+                  continue
+              if check_pair(c_http, o_http):
+                  selected_ver = ver
+                  break
+              if c_http.startswith(OLD_BASE) and o_http.startswith(OLD_BASE):
+                  c_rel = c_http[len(OLD_BASE):]
+                  o_rel = o_http[len(OLD_BASE):]
+                  for base in candidate_bases:
+                      if check_pair(base + c_rel, base + o_rel):
+                          selected_ver = ver
+                          needed_mirror = base
+                          break
+                  if selected_ver:
+                      break
+
+          if not selected_ver:
+              print("::error::No reachable ONNX Runtime iOS pod archive found on download.onnxruntime.ai, z14 static site, or CocoaPods Trunk.")
+              sys.exit(1)
+
+          print(f"[ios-ort-fix] Found working onnxruntime-objc/c version: {selected_ver} (mirror={needed_mirror})")
+          if needed_mirror:
+              install_curl_wrapper(needed_mirror)
+
+          # Patch flutter_onnxruntime.podspec in pub cache so CocoaPods accepts the working version
+          pub_roots = []
+          if os.environ.get("PUB_CACHE"):
+              pub_roots.append(Path(os.environ["PUB_CACHE"]))
+          pub_roots.append(Path.home() / ".pub-cache")
+          pub_roots.append(Path("ios/.symlinks"))
+
+          patched = 0
+          for root in pub_roots:
+              if not root.exists():
+                  continue
+              for podspec in root.rglob("flutter_onnxruntime.podspec"):
+                  text = podspec.read_text(encoding="utf-8")
+                  new_text, count = re.subn(
+                      r"(dependency\s+['\"]onnxruntime-objc['\"]\s*,\s*['\"])[^'\"]+(['\"])",
+                      rf"\g<1>{selected_ver}\g<2>",
+                      text,
+                  )
+                  if count > 0:
+                      podspec.write_text(new_text, encoding="utf-8")
+                      print(f"[ios-ort-fix] Patched {podspec} -> onnxruntime-objc {selected_ver}")
+                      patched += 1
+
+          if patched == 0:
+              print("::error::Could not locate flutter_onnxruntime.podspec to update onnxruntime-objc version.")
+              sys.exit(1)
+
+          env = os.environ.copy()
+          if needed_mirror:
+              env["PATH"] = f"{WRAPPER_DIR}:{env.get('PATH', '')}"
+          subprocess.check_call(
+              ["pod", "update", "onnxruntime-objc", "onnxruntime-c"],
+              cwd="ios",
+              env=env,
+          )
+          PY
       - name: Build unsigned device application
         run: |
           export PATH="$RUNNER_TEMP/ort-curl-bin:$PATH"
