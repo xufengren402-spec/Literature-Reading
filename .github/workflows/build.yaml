@@ -1,4 +1,4 @@
-name: Modu Packages
+name: name: Literature Reading 自动打包
 
 on:
   workflow_dispatch:
@@ -12,8 +12,8 @@ on:
         default: ''
         type: string
       targets:
-        description: 'all or comma-separated targets (linux-x64,linux-arm64,windows-x64,windows-arm64,macos-x64,macos-arm64,android,ios,harmony)'
-        default: all
+        description: 'all or comma-separated targets (linux-x64,linux-arm64,windows-x64,windows-arm64,macos-x64,macos-arm64,android,ios)'
+        default: windows-x64,ios
         type: string
       release_tag:
         description: 'Optional version tag to publish only after all packages pass (for example v1.0.4)'
@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: modu-packages-${{ github.ref }}-${{ github.sha }}-${{ inputs.appimage_smoke_run_id || inputs.targets || 'all' }}
+  group: modu-packages-${{ github.ref }}-${{ github.sha }}-${{ inputs.appimage_smoke_run_id || inputs.targets || 'windows-x64,ios' }}
   cancel-in-progress: false
 
 jobs:
@@ -50,12 +50,11 @@ jobs:
       linux_appimage: ${{ steps.matrix.outputs.linux_appimage }}
       android: ${{ steps.matrix.outputs.android }}
       ios: ${{ steps.matrix.outputs.ios }}
-      harmony: ${{ steps.matrix.outputs.harmony }}
     steps:
       - uses: actions/checkout@v4
       - id: matrix
         env:
-          MODU_BUILD_TARGETS: ${{ inputs.targets || 'all' }}
+          MODU_BUILD_TARGETS: ${{ inputs.targets || 'windows-x64,ios' }}
         run: node scripts/release/matrix.mjs
 
   quality:
@@ -556,15 +555,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  harmony:
-    needs: targets
-    if: needs.targets.outputs.harmony == 'true'
-    uses: ./.github/workflows/harmony-cloud.yml
-    with:
-      build_hap: true
-    secrets:
-      HARMONY_LINUX_TOOLS_URL: ${{ secrets.HARMONY_LINUX_TOOLS_URL }}
-
   release:
     if: >-
       always() && !cancelled() && !inputs.appimage_smoke_run_id &&
@@ -573,9 +563,8 @@ jobs:
       (needs.targets.outputs.has_desktop != 'true' || needs.desktop.result == 'success') &&
       (needs.targets.outputs.linux_appimage != 'true' || needs.linux_appimage_smoke.result == 'success') &&
       (needs.targets.outputs.android != 'true' || needs.android.result == 'success') &&
-      (needs.targets.outputs.ios != 'true' || needs.ios.result == 'success') &&
-      (needs.targets.outputs.harmony != 'true' || needs.harmony.result == 'success')
-    needs: [quality, models, targets, desktop, linux_appimage_smoke, android, ios, harmony]
+      (needs.targets.outputs.ios != 'true' || needs.ios.result == 'success')
+    needs: [quality, models, targets, desktop, linux_appimage_smoke, android, ios]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -594,11 +583,11 @@ jobs:
           CREATE_RELEASE_TAG: ${{ !startsWith(github.ref, 'refs/tags/') }}
           REPLACE_RELEASE: ${{ inputs.replace_release || false }}
           EXPECTED_TAG_COMMIT: ${{ inputs.expected_tag_commit }}
-          RELEASE_TARGETS: ${{ inputs.targets || 'all' }}
+          RELEASE_TARGETS: ${{ inputs.targets || 'windows-x64,ios' }}
         run: |
           expected_tag="v$(sed -n 's/^version: *\([^+]*\).*/\1/p' pubspec.yaml)"
           test "$RELEASE_TAG" = "$expected_tag"
-          python3 scripts/release/validate_assets.py dist-release "$RELEASE_TAG" --include-harmony --targets "$RELEASE_TARGETS"
+          python3 scripts/release/validate_assets.py dist-release "$RELEASE_TAG" --targets "$RELEASE_TARGETS"
           installers=()
           for asset in dist-release/*; do
             if [[ -f "$asset" && "$asset" != *.sha256 ]]; then
@@ -648,25 +637,3 @@ jobs:
           else
             gh release create "$RELEASE_TAG" "${installers[@]}" --verify-tag --prerelease --latest=false --title "默读 $RELEASE_TAG · Beta" --notes-file docs/RELEASE_NOTES.md
           fi
-
-
-  notify-telegram:
-    # Releases published with GITHUB_TOKEN do not trigger release workflows.
-    needs: release
-    if: needs.release.result == 'success'
-    uses: ./.github/workflows/telegram-release.yml
-    with:
-      release_tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
-    secrets:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-
-  notify-qq:
-    # Publishing with GITHUB_TOKEN suppresses the release event, so call this directly.
-    needs: release
-    if: needs.release.result == 'success'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/qq-release.yml
-    with:
-      release_tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
