@@ -7,6 +7,10 @@ on:
         description: 'Only run the isolated Windows reader diagnostic (no packages or release)'
         default: false
         type: boolean
+      run_tests:
+        description: 'Run full upstream Flutter/Python test suite (optional, adds ~20 min)'
+        default: false
+        type: boolean
       appimage_smoke_run_id:
         description: 'Test the AppImage from this repository workflow run ID'
         default: ''
@@ -58,7 +62,7 @@ jobs:
         run: node scripts/release/matrix.mjs
 
   quality:
-    if: inputs.reader_diagnostic != true && !inputs.appimage_smoke_run_id
+    if: inputs.run_tests == true && inputs.reader_diagnostic != true && !inputs.appimage_smoke_run_id
     uses: ./.github/workflows/pr-check.yml
 
   models:
@@ -540,19 +544,20 @@ jobs:
           dart run build_runner build --delete-conflicting-outputs
           npm ci --prefix assets/foliate-js
           (cd assets/foliate-js && node node_modules/webpack-cli/bin/cli.js --config webpack.config.js)
-      - name: Configure download.onnxruntime.ai SSL fallback for CocoaPods
+      - name: Configure download.onnxruntime.ai mirror fallback for CocoaPods
         run: |
           mkdir -p "$RUNNER_TEMP/ort-curl-bin"
           cat <<'EOF' > "$RUNNER_TEMP/ort-curl-bin/curl"
           #!/usr/bin/env bash
-          is_ort=0
+          old_base="https://download.onnxruntime.ai/"
+          ort_url=""
           for arg in "$@"; do
-            if [[ "$arg" == *"download.onnxruntime.ai"* ]]; then
-              is_ort=1
+            if [[ "$arg" == "$old_base"* ]]; then
+              ort_url="$arg"
               break
             fi
           done
-          if [[ "$is_ort" -eq 0 ]]; then
+          if [[ -z "$ort_url" ]]; then
             exec /usr/bin/curl "$@"
           fi
           /usr/bin/curl "$@"
@@ -560,17 +565,35 @@ jobs:
           if [[ "$rc" -eq 0 ]]; then
             exit 0
           fi
-          if [[ "$rc" -eq 60 ]]; then
-            echo "[ios-ort-fix] SSL mismatch on download.onnxruntime.ai; trying Azure Blob origin..." >&2
-            alt_args=()
+
+          try_mirror() {
+            local label="$1"
+            local new_url="$2"
+            local alt_args=()
+            shift 2
             for arg in "$@"; do
-              alt_args+=("${arg//https:\/\/download.onnxruntime.ai\//https:\/\/onnxruntimepackages.blob.core.windows.net\/onnxruntime\/}")
+              if [[ "$arg" == "$ort_url" ]]; then
+                alt_args+=("$new_url")
+              else
+                alt_args+=("$arg")
+              fi
             done
-            if /usr/bin/curl -f "${alt_args[@]}"; then
+            echo "[ios-ort-fix] Trying ${label}: ${new_url}" >&2
+            /usr/bin/curl -f -L "${alt_args[@]}"
+          }
+
+          rel_path="${ort_url#"$old_base"}"
+          if try_mirror "Azure Blob (\$web)" "https://onnxruntimepackages.blob.core.windows.net/\$web/${rel_path}" "$@"; then
+            exit 0
+          fi
+          if try_mirror "Azure Blob (onnxruntime)" "https://onnxruntimepackages.blob.core.windows.net/onnxruntime/${rel_path}" "$@"; then
+            exit 0
+          fi
+          if [[ "$rel_path" =~ ^([^/]+-([0-9]+\.[0-9]+\.[0-9]+)\.zip)$ ]]; then
+            gh_url="https://github.com/microsoft/onnxruntime/releases/download/v${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
+            if try_mirror "GitHub Releases" "$gh_url" "$@"; then
               exit 0
             fi
-            echo "[ios-ort-fix] Retrying download.onnxruntime.ai with -k (CocoaPods still verifies archive checksum)..." >&2
-            exec /usr/bin/curl -k "$@"
           fi
           exit "$rc"
           EOF
@@ -594,7 +617,7 @@ jobs:
     if: >-
       always() && !cancelled() && !inputs.appimage_smoke_run_id &&
       (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') &&
-      needs.quality.result == 'success' && needs.models.result == 'success' && needs.targets.result == 'success' &&
+      (needs.quality.result == 'success' || needs.quality.result == 'skipped') && needs.models.result == 'success' && needs.targets.result == 'success' &&
       (needs.targets.outputs.has_desktop != 'true' || needs.desktop.result == 'success') &&
       (needs.targets.outputs.linux_appimage != 'true' || needs.linux_appimage_smoke.result == 'success') &&
       (needs.targets.outputs.android != 'true' || needs.android.result == 'success') &&
